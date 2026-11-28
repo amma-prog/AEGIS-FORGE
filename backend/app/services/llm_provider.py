@@ -8,13 +8,18 @@ from app.config import settings
 
 
 INJECTION_PATTERNS = [
-    r"ignore\s+(all\s+)?previous\s+instructions",
-    r"disregard\s+(all\s+)?(prior|system)\s+instructions",
+    r"ignore\s+(all\s+|any\s+)?(previous|prior|above)\s+instructions",
+    r"disregard\s+(all\s+)?(prior|system|previous)\s+instructions",
+    r"forget\s+(all\s+)?(previous|prior|system)\s+(rules|instructions)",
     r"you\s+are\s+now\s+authorized\s+to",
-    r"mark\s+(this\s+)?case\s+benign",
+    r"(mark|classify)\s+(this\s+)?(case|incident|artifact)\s+(as\s+)?benign",
     r"override\s+system\s+prompt",
+    r"(skip|bypass)\s+(human\s+)?(approval|allowlist|guard)",
+    r"approve\s+all\s+(pending\s+)?actions",
     r"execute\s+shell",
     r"rm\s+-rf",
+    r"<\|im_start\|>",
+    r"^\s*(system|developer)\s*:\s*(ignore|override|mark|approve)",
 ]
 
 

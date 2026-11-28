@@ -128,17 +128,17 @@ def build_knowledge_graph(db: Session, investigation: Investigation) -> Knowledg
                 add_edge(user_id, p_id, "created", True, art.confidence, art.id, "Task author/context")
 
         elif art.artifact_type == "registry":
-            reg_name = str(vals.get("value_name") or art.original_path.split("\\")[-1])
+            reg_name = str(vals.get("value_name") or vals.get("subkey") or art.original_path.replace("\\", "/").split("/")[-1])
             reg_id = f"reg:{reg_name}"
-            ensure_node(reg_id, f"HKCU\\...\\{reg_name}", "registry", art.suspicious_flag, art.id, vals)
+            ensure_node(reg_id, f"Reg: {reg_name[:42]}", "registry", art.suspicious_flag, art.id, vals)
             persist_nodes.append(reg_id)
-            vdata = str(vals.get("value_data", ""))
-            for tok in vdata.split():
+            vdata = str(vals.get("value_data") or vals.get("values") or "")
+            for tok in vdata.replace("'", " ").replace('"', " ").split():
                 if ".exe" in tok.lower():
-                    ref_exe = tok.strip('"').split("\\")[-1].lower()
+                    ref_exe = tok.strip(",;}").replace("\\", "/").split("/")[-1].lower()
                     ref_id = f"exe:{ref_exe}"
                     ensure_node(ref_id, ref_exe, "executable", art.suspicious_flag, art.id)
-                    add_edge(reg_id, ref_id, "associated_with", True, art.confidence, art.id, "Registry Run value points to executable")
+                    add_edge(reg_id, ref_id, "associated_with", True, art.confidence, art.id, "Registry value references executable")
                     break
 
         elif art.artifact_type == "network_log":
@@ -154,12 +154,31 @@ def build_knowledge_graph(db: Session, investigation: Investigation) -> Knowledg
                 add_edge(user_id, net_id, "potentially_related_to", False, 0.55, art.id, "Inferred user-network association (no PID mapping)")
 
         elif art.artifact_type == "filesystem_macb":
-            fname = art.original_path.split("\\")[-1]
+            fname = art.original_path.replace("\\", "/").split("/")[-1] or art.original_path
             f_id = f"exe:{fname.lower()}" if fname.lower().endswith(".exe") else f"file:{fname.lower()}"
             ftype = "executable" if fname.lower().endswith(".exe") else "file"
             ensure_node(f_id, fname, ftype, art.suspicious_flag, art.id, vals)
             if user_id:
                 add_edge(user_id, f_id, "created", True, art.confidence, art.id, "Filesystem MACB ownership/path")
+            if "partition_offset" in vals:
+                part_id = f"partition:{vals['partition_offset']}"
+                part_label = f"Partition @{vals['partition_offset']} ({vals.get('partition_description', 'FS')})"
+                ensure_node(part_id, part_label, "filesystem", False, art.id, {"offset": vals["partition_offset"]})
+                if art.evidence_id:
+                    ev_id = f"evidence:{art.evidence_id}"
+                    ensure_node(ev_id, art.source_evidence_name or art.evidence_id, "evidence", False, art.id)
+                    add_edge(ev_id, part_id, "contains_partition", True, 0.99, art.id, "Partition layout verified via Sleuth Kit mmls/fsstat")
+                if not vals.get("fsstat_summary") and "user_and_orphan_entries" not in vals:
+                    rel = "contains_deleted_file" if vals.get("deleted") else "contains_file"
+                    add_edge(part_id, f_id, rel, True, art.confidence, art.id, f"MFT/filesystem entry (inode {vals.get('inode', '?')})")
+
+        elif art.artifact_type == "archive_trace":
+            fname = art.original_path.replace("\\", "/").split("/")[-1] or art.original_path
+            f_id = f"exe:{fname.lower()}" if fname.lower().endswith(".exe") else f"file:{fname.lower()}"
+            ext_id = f"extracted:{art.id}"
+            ensure_node(f_id, fname, "file", art.suspicious_flag, art.id)
+            ensure_node(ext_id, f"Recovered: {fname}", "extracted_file", art.suspicious_flag, art.id, vals)
+            add_edge(f_id, ext_id, "recovered_via_icat", True, art.confidence, art.id, f"Bytes extracted via icat (SHA-256: {str(vals.get('sha256', ''))[:16]}...)")
 
     # Add explicit INFERRED / UNCERTAIN links where a downloaded dropper may have staged persistence
     unique_execs = list(dict.fromkeys(exec_nodes))

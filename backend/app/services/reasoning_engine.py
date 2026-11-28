@@ -128,7 +128,18 @@ def evaluate_competing_hypotheses(
 
     else:
         # General compromise vs benign/pre-existing competing hypotheses
-        supp_comp = [a.id for a in (downloads + executions + persistence + network)]
+        # IMPORTANT: Ordinary benign artifacts (registry, prefetch, lnk, event_log) do NOT indicate compromise
+        # unless they carry suspicious indicators or temporal anomalies.
+        susp_all = [a for a in artifacts if a.suspicious_flag]
+        susp_downloads = [a for a in downloads if a.suspicious_flag]
+        susp_executions = [a for a in executions if a.suspicious_flag]
+        susp_persistence = [a for a in persistence if a.suspicious_flag]
+        susp_network = [a for a in network if a.suspicious_flag]
+
+        susp_exec_clusters = {a.correlation_group or a.id for a in susp_executions}
+        susp_persist_clusters = {a.correlation_group or a.id for a in susp_persistence}
+
+        supp_comp = [a.id for a in susp_all]
         missing_comp = []
         if not network:
             missing_comp.append("Firewall / PCAP network telemetry confirming external C2")
@@ -139,57 +150,87 @@ def evaluate_competing_hypotheses(
         if not missing_comp:
             missing_comp.append("Volatile memory dump / full packet capture for payload inspection")
 
-        # Score based on independent clusters rather than raw artifact count
         independent_stages = sum([
-            1 if downloads else 0,
-            min(len(exec_clusters), 2),
-            min(len(persist_clusters), 1),
-            1 if network else 0,
+            1 if susp_downloads else 0,
+            min(len(susp_exec_clusters), 2),
+            min(len(susp_persist_clusters), 1),
+            1 if susp_network else 0,
             1 if timestomp_anomalies else 0,
         ])
-        comp_score = min(0.92, round(0.20 + independent_stages * 0.14, 2))
-        comp_conf = "high" if comp_score >= 0.75 else ("moderate" if comp_score >= 0.45 else "low")
-        comp_status = "leading" if comp_score >= 0.55 else "insufficient_evidence"
+        # Account for non-empty suspicious artifacts even if outside the 4 primary categories (e.g. deleted files)
+        if independent_stages == 0 and susp_all:
+            independent_stages = 1
+
+        if independent_stages == 0:
+            comp_score = 0.15 if artifacts else 0.10
+            comp_conf = "low"
+            comp_status = "insufficient_evidence"
+        else:
+            comp_score = min(0.92, round(0.22 + independent_stages * 0.14, 2))
+            comp_conf = "high" if comp_score >= 0.75 else ("moderate" if comp_score >= 0.45 else "low")
+            comp_status = "leading" if comp_score >= 0.50 else "active"
 
         h_comp = Hypothesis(
             investigation_id=investigation.id,
             title="H1: Active security incident (execution and/or persistence confirmed by multi-stage artifacts)",
-            statement="Observed artifacts indicate unauthorized binary staging/execution" + (" with deliberate timestamp manipulation and persistence." if timestomp_anomalies or persistence else "."),
+            statement="Observed suspicious artifacts indicate unauthorized binary staging/execution" + (" with deliberate timestamp manipulation and persistence." if timestomp_anomalies or susp_persistence else "."),
             status=comp_status,
             score=comp_score,
             confidence_label=comp_conf,
             supporting_artifact_ids=supp_comp,
-            contradicting_artifact_ids=[],
+            contradicting_artifact_ids=[a.id for a in artifacts if not a.suspicious_flag][:5] if independent_stages == 0 else [],
             missing_evidence=missing_comp,
             dependent_artifact_clusters=clusters,
             assumptions=["System clocks across logs are comparable once normalized to UTC."],
             limitations="Dependent artifacts (e.g. LNK + Prefetch + Event 4688) are grouped as single independent clusters to avoid inflated certainty.",
             reasoning_summary=(
-                f"Evaluated {len(supp_comp)} supporting artifacts across {independent_stages} independent lifecycle stages "
-                f"(clusters={len(clusters)}, timestomp_anomalies={len(timestomp_anomalies)})."
+                f"Evaluated {len(supp_comp)} suspicious supporting artifacts across {independent_stages} independent suspicious stages "
+                f"(total_artifacts={len(artifacts)}, clusters={len(clusters)}, timestomp_anomalies={len(timestomp_anomalies)})."
             ),
             is_demo=investigation.is_demo,
         )
 
-        contra_benign = [a.id for a in artifacts if a.suspicious_flag]
-        benign_score = round(max(0.08, 1.0 - comp_score - 0.05), 2)
+        contra_benign = [a.id for a in susp_all]
+        has_contradictions = bool(contra_benign or timestomp_anomalies)
+        if timestomp_anomalies or (susp_executions and susp_persistence):
+            benign_status = "refuted"
+            benign_score = round(max(0.08, 1.0 - comp_score - 0.05), 2)
+            benign_conf = "low"
+            benign_lim = "Contradicted by suspicious indicators" + (" including $SI vs $FN timestomping." if timestomp_anomalies else ".")
+            benign_summary = f"Refuted by {len(contra_benign)} suspicious artifacts and {len(timestomp_anomalies)} timestamp inconsistencies."
+        elif has_contradictions:
+            benign_status = "weakened"
+            benign_score = round(max(0.18, 1.0 - comp_score - 0.05), 2)
+            benign_conf = "low"
+            benign_lim = "Contradicted by suspicious indicators."
+            benign_summary = f"Weakened by {len(contra_benign)} suspicious artifacts and {len(timestomp_anomalies)} timestamp inconsistencies."
+        elif artifacts:
+            benign_status = "active"
+            benign_score = 0.58 if rollover_gaps else 0.72
+            benign_conf = "moderate"
+            benign_lim = "No suspicious execution, persistence, or network indicators observed in inspected artifacts; absence of evidence does not guarantee absence of compromise."
+            benign_summary = f"Active: 0 suspicious indicators and 0 timestamp inconsistencies across {len(artifacts)} inspected artifacts."
+        else:
+            benign_status = "insufficient_evidence"
+            benign_score = 0.50
+            benign_conf = "low"
+            benign_lim = "No forensic artifacts available to evaluate."
+            benign_summary = "Insufficient evidence: 0 artifacts inspected."
+
         h_benign = Hypothesis(
             investigation_id=investigation.id,
             title="H2: Benign administrative activity or pre-existing legitimate software",
-            statement="Flagged artifacts reflect routine administrative tooling or pre-existing legitimate files rather than an attack.",
-            status="refuted" if (timestomp_anomalies or (executions and persistence)) else "weakened",
+            statement="Observed artifacts reflect routine administrative tooling or pre-existing legitimate files rather than an attack.",
+            status=benign_status,
             score=benign_score,
-            confidence_label="low",
+            confidence_label=benign_conf,
             supporting_artifact_ids=[a.id for a in artifacts if not a.suspicious_flag][:5],
             contradicting_artifact_ids=contra_benign,
             missing_evidence=["Valid vendor Authenticode signature", "Approved IT change-management ticket"],
             dependent_artifact_clusters=[],
             assumptions=["Assumes no anti-forensic timestomping or masquerading occurred."],
-            limitations="Contradicted by suspicious indicators" + (" including $SI vs $FN timestomping." if timestomp_anomalies else "."),
-            reasoning_summary=(
-                f"Weakened/Refuted by {len(contra_benign)} suspicious artifacts and "
-                f"{len(timestomp_anomalies)} timestamp inconsistencies."
-            ),
+            limitations=benign_lim,
+            reasoning_summary=benign_summary,
             is_demo=investigation.is_demo,
         )
         generated.extend([h_comp, h_benign])

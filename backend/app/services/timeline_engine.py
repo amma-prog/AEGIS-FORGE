@@ -80,9 +80,10 @@ def reconstruct_timeline(db: Session, investigation: Investigation, actor: str =
         ev_type = ARTIFACT_TO_EVENT_TYPE.get(art.artifact_type, "filesystem")
         severity = "high" if art.suspicious_flag else "info"
 
-        # Check $SI vs $FN timestomping
+        # Check $SI Created vs $FN Created timestomping
         si_dt = _parse_iso(vals.get("si_created"))
         fn_dt = _parse_iso(vals.get("fn_created"))
+        si_mtime = _parse_iso(vals.get("si_mtime"))
         if si_dt and fn_dt and (fn_dt - si_dt).total_seconds() > 86400:
             inconsistency_flag = True
             inconsistency_detail = (
@@ -91,6 +92,15 @@ def reconstruct_timeline(db: Session, investigation: Investigation, actor: str =
             )
             ev_type = "anomaly"
             severity = "critical"
+            inconsistencies.append(inconsistency_detail)
+        elif si_mtime and fn_dt and (fn_dt - si_mtime).total_seconds() > 86400:
+            inconsistency_flag = True
+            inconsistency_detail = (
+                f"Timestomping / backdated mtime indicator: $SI Modified ({si_mtime.isoformat()}) predates "
+                f"$FILE_NAME Created ({fn_dt.isoformat()}) by {int((fn_dt - si_mtime).days)} days."
+            )
+            ev_type = "anomaly"
+            severity = "high"
             inconsistencies.append(inconsistency_detail)
 
         # Check future timestamp anomaly
@@ -110,7 +120,8 @@ def reconstruct_timeline(db: Session, investigation: Investigation, actor: str =
             inconsistencies.append(inconsistency_detail)
 
         user_acct = str(vals.get("user") or vals.get("username") or vals.get("author") or "SYSTEM")
-        title = f"[{art.artifact_type.upper()}] {art.original_path.split('\\')[-1]}"
+        fname = art.original_path.replace("\\", "/").split("/")[-1]
+        title = f"[{art.artifact_type.upper()}] {fname}"
         if inconsistency_flag:
             title = f"ANOMALY: {title}"
 

@@ -214,6 +214,8 @@ class AIConclusion(BaseModel):
     reasoning: str
     confidence: float
     limitations: str
+    provenance: List[Dict[str, Any]] = []
+    citations_verified: bool = True
 
 
 class AIInvestigationResponse(BaseModel):
@@ -228,6 +230,8 @@ class AIInvestigationResponse(BaseModel):
     unknowns: List[str]
     recommended_examinations: List[str]
     prompt_injection_warnings: List[str] = []
+    citation_validation_passed: bool = True
+    unverified_citations_rejected: List[str] = []
 
 
 # --- Module H: Controlled AI Agent ---
