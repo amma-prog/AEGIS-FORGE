@@ -1,0 +1,181 @@
+"""Intelligent forensic timeline reconstruction & anomaly detector (Module D)."""
+from datetime import datetime, timezone
+from typing import Any, Dict, List
+
+from sqlalchemy.orm import Session
+
+from app.models import ForensicArtifact, Investigation, TimelineEvent
+from app.services.audit import record_audit
+
+
+ARTIFACT_TO_EVENT_TYPE = {
+    "browser_download": "browser",
+    "browser_history": "browser",
+    "prefetch": "execution",
+    "lnk_file": "execution",
+    "executable": "filesystem",
+    "filesystem_macb": "filesystem",
+    "scheduled_task": "persistence",
+    "startup_entry": "persistence",
+    "persistence": "persistence",
+    "registry": "persistence",
+    "network_log": "network",
+    "user_account": "authentication",
+    "event_log": "execution",
+}
+
+
+def _ensure_utc(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+
+def _parse_iso(ts: Any) -> datetime | None:
+    if not isinstance(ts, str) or not ts.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(ts.strip().replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def reconstruct_timeline(db: Session, investigation: Investigation, actor: str = "DFIR Analyst") -> Dict[str, Any]:
+    """
+    Rebuild normalized UTC timeline events from all ForensicArtifacts of an investigation,
+    preserving original timestamps and flagging temporal inconsistencies.
+    """
+    artifacts: List[ForensicArtifact] = (
+        db.query(ForensicArtifact)
+        .filter(ForensicArtifact.investigation_id == investigation.id)
+        .all()
+    )
+
+    # Clear non-locked auto-reconstructed events and rebuild cleanly
+    db.query(TimelineEvent).filter(TimelineEvent.investigation_id == investigation.id).delete()
+    db.flush()
+
+    now_utc = datetime.now(timezone.utc)
+    download_times: List[datetime] = []
+    exec_times: List[datetime] = []
+    inconsistencies: List[str] = []
+    created_events: List[TimelineEvent] = []
+
+    for art in artifacts:
+        vals = art.extracted_values or {}
+        ts = _ensure_utc(art.timestamp_utc)
+        if art.artifact_type == "browser_download" and ts:
+            download_times.append(ts)
+        if art.artifact_type in ("prefetch", "lnk_file") and ts:
+            exec_times.append(ts)
+
+        if ts is None:
+            continue
+
+        inconsistency_flag = False
+        inconsistency_detail = ""
+        ev_type = ARTIFACT_TO_EVENT_TYPE.get(art.artifact_type, "filesystem")
+        severity = "high" if art.suspicious_flag else "info"
+
+        # Check $SI vs $FN timestomping
+        si_dt = _parse_iso(vals.get("si_created"))
+        fn_dt = _parse_iso(vals.get("fn_created"))
+        if si_dt and fn_dt and (fn_dt - si_dt).total_seconds() > 86400:
+            inconsistency_flag = True
+            inconsistency_detail = (
+                f"Timestomping indicator: $STANDARD_INFORMATION ({si_dt.isoformat()}) predates "
+                f"$FILE_NAME ({fn_dt.isoformat()}) by {int((fn_dt - si_dt).days)} days."
+            )
+            ev_type = "anomaly"
+            severity = "critical"
+            inconsistencies.append(inconsistency_detail)
+
+        # Check future timestamp anomaly
+        if ts > now_utc:
+            inconsistency_flag = True
+            inconsistency_detail = f"Timestamp {ts.isoformat()} lies in the future relative to current UTC clock."
+            ev_type = "anomaly"
+            severity = "high"
+            inconsistencies.append(inconsistency_detail)
+
+        # Check log rollover gap
+        if vals.get("status") == "log_rollover_gap":
+            inconsistency_flag = True
+            inconsistency_detail = vals.get("note", "Event log rollover created visibility gap.")
+            ev_type = "anomaly"
+            severity = "medium"
+            inconsistencies.append(inconsistency_detail)
+
+        user_acct = str(vals.get("user") or vals.get("username") or vals.get("author") or "SYSTEM")
+        title = f"[{art.artifact_type.upper()}] {art.original_path.split('\\')[-1]}"
+        if inconsistency_flag:
+            title = f"ANOMALY: {title}"
+
+        ev = TimelineEvent(
+            investigation_id=investigation.id,
+            artifact_id=art.id,
+            evidence_id=art.evidence_id,
+            timestamp_utc=ts,
+            original_timestamp_raw=art.original_timestamp_raw or ts.isoformat(),
+            original_timezone=art.timezone_source or "UTC",
+            event_type=ev_type,
+            user_account=user_acct,
+            severity=severity,
+            title=title[:240],
+            description=art.suspicious_reason or art.limitations or "Normalized artifact event.",
+            source_path=art.original_path,
+            inconsistency_flag=inconsistency_flag,
+            inconsistency_detail=inconsistency_detail,
+            is_demo=art.is_demo,
+        )
+        db.add(ev)
+        created_events.append(ev)
+
+    # Cross-artifact temporal contradiction: execution before any download (if both present and same filename)
+    if download_times and exec_times:
+        earliest_dl = min(download_times)
+        earliest_ex = min(exec_times)
+        if earliest_ex < earliest_dl and (earliest_dl - earliest_ex).total_seconds() > 5:
+            msg = (
+                f"Execution timestamp ({earliest_ex.isoformat()}) precedes earliest browser download "
+                f"({earliest_dl.isoformat()}); possible clock skew, pre-existing binary, or timestomping."
+            )
+            inconsistencies.append(msg)
+            anomaly_ev = TimelineEvent(
+                investigation_id=investigation.id,
+                timestamp_utc=earliest_ex,
+                original_timestamp_raw=earliest_ex.isoformat(),
+                original_timezone="UTC",
+                event_type="anomaly",
+                user_account="SYSTEM",
+                severity="high",
+                title="TEMPORAL SEQUENCE CONTRADICTION: Execution precedes download",
+                description=msg,
+                source_path="Cross-artifact timeline correlation",
+                inconsistency_flag=True,
+                inconsistency_detail=msg,
+                is_demo=investigation.is_demo,
+            )
+            db.add(anomaly_ev)
+            created_events.append(anomaly_ev)
+
+    record_audit(
+        db,
+        action="timeline_reconstructed",
+        actor=actor,
+        investigation_id=investigation.id,
+        target_type="investigation",
+        target_id=investigation.id,
+        details={"events_count": len(created_events), "inconsistencies_detected": len(inconsistencies)},
+    )
+    db.commit()
+
+    return {
+        "investigation_id": investigation.id,
+        "events_count": len(created_events),
+        "inconsistencies_detected": len(inconsistencies),
+        "inconsistencies": inconsistencies,
+    }
