@@ -154,12 +154,12 @@ def build_knowledge_graph(db: Session, investigation: Investigation) -> Knowledg
                 add_edge(user_id, net_id, "potentially_related_to", False, 0.55, art.id, "Inferred user-network association (no PID mapping)")
 
         elif art.artifact_type == "filesystem_macb":
-            fname = art.original_path.replace("\\", "/").split("/")[-1] or art.original_path
+            raw_path = art.original_path.replace("\\", "/")
+            fname = raw_path.split("/")[-1].strip() or art.original_path
             f_id = f"exe:{fname.lower()}" if fname.lower().endswith(".exe") else f"file:{fname.lower()}"
             ftype = "executable" if fname.lower().endswith(".exe") else "file"
             ensure_node(f_id, fname, ftype, art.suspicious_flag, art.id, vals)
-            if user_id:
-                add_edge(user_id, f_id, "created", True, art.confidence, art.id, "Filesystem MACB ownership/path")
+
             if "partition_offset" in vals:
                 part_id = f"partition:{vals['partition_offset']}"
                 part_label = f"Partition @{vals['partition_offset']} ({vals.get('partition_description', 'FS')})"
@@ -171,6 +171,19 @@ def build_knowledge_graph(db: Session, investigation: Investigation) -> Knowledg
                 if not vals.get("fsstat_summary") and "user_and_orphan_entries" not in vals:
                     rel = "contains_deleted_file" if vals.get("deleted") else "contains_file"
                     add_edge(part_id, f_id, rel, True, art.confidence, art.id, f"MFT/filesystem entry (inode {vals.get('inode', '?')})")
+            else:
+                evd_name = art.source_evidence_name or "Evidence Image"
+                evd_id = f"evd:{evd_name}"
+                ensure_node(evd_id, evd_name, "download", False, art.id)
+                add_edge(evd_id, f_id, "contained_in", True, 1.0, art.id, f"Extracted from {evd_name}")
+
+            if art.timestamp_utc and not vals.get("fsstat_summary") and "user_and_orphan_entries" not in vals:
+                ts_label = art.timestamp_utc.strftime("%Y-%m-%d")
+                ts_id = f"ts:{ts_label}"
+                ensure_node(ts_id, ts_label, "timestamp", False, art.id)
+                add_edge(f_id, ts_id, "modified", True, art.confidence, art.id, "Filesystem modification time")
+            if user_id:
+                add_edge(user_id, f_id, "created", True, art.confidence, art.id, "Filesystem MACB ownership/path")
 
         elif art.artifact_type == "archive_trace":
             fname = art.original_path.replace("\\", "/").split("/")[-1] or art.original_path

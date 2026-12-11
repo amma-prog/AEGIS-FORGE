@@ -112,6 +112,12 @@ class ArtifactOut(BaseModel):
     timezone_source: str
     extraction_tool: str
     source_evidence_name: str
+    source_evidence_sha256: Optional[str] = None
+    artifact_sha256: Optional[str] = None
+    partition: str = "N/A"
+    extraction_method: str = "automated_parser"
+    parser_name: str = ""
+    provenance_metadata: Dict[str, Any] = {}
     confidence: float
     limitations: str
     suspicious_flag: bool
@@ -209,13 +215,14 @@ class AIConclusion(BaseModel):
     claim: str
     category: str  # observed_fact | inference | hypothesis | assumption | unknown
     supporting_artifact_ids: List[str]
+    supporting_evidence_ids: List[str] = []
     evidence_paths: List[str]
     relevant_timestamps: List[str]
     reasoning: str
     confidence: float
     limitations: str
-    provenance: List[Dict[str, Any]] = []
-    citations_verified: bool = True
+    citation_valid: bool = True
+    citation_errors: List[str] = []
 
 
 class AIInvestigationResponse(BaseModel):
@@ -230,8 +237,7 @@ class AIInvestigationResponse(BaseModel):
     unknowns: List[str]
     recommended_examinations: List[str]
     prompt_injection_warnings: List[str] = []
-    citation_validation_passed: bool = True
-    unverified_citations_rejected: List[str] = []
+    citation_validation: Dict[str, Any] = {}
 
 
 # --- Module H: Controlled AI Agent ---

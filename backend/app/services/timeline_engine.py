@@ -1,6 +1,6 @@
 """Intelligent forensic timeline reconstruction & anomaly detector (Module D)."""
 from datetime import datetime, timezone
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
 from sqlalchemy.orm import Session
 
@@ -59,8 +59,9 @@ def reconstruct_timeline(db: Session, investigation: Investigation, actor: str =
     db.flush()
 
     now_utc = datetime.now(timezone.utc)
-    download_times: List[datetime] = []
-    exec_times: List[datetime] = []
+    download_items: List[Tuple[datetime, ForensicArtifact]] = []
+    exec_items: List[Tuple[datetime, ForensicArtifact]] = []
+    network_items: List[Tuple[datetime, ForensicArtifact]] = []
     inconsistencies: List[str] = []
     created_events: List[TimelineEvent] = []
 
@@ -68,9 +69,11 @@ def reconstruct_timeline(db: Session, investigation: Investigation, actor: str =
         vals = art.extracted_values or {}
         ts = _ensure_utc(art.timestamp_utc)
         if art.artifact_type == "browser_download" and ts:
-            download_times.append(ts)
+            download_items.append((ts, art))
         if art.artifact_type in ("prefetch", "lnk_file") and ts:
-            exec_times.append(ts)
+            exec_items.append((ts, art))
+        if art.artifact_type == "network_log" and ts:
+            network_items.append((ts, art))
 
         if ts is None:
             continue
@@ -146,26 +149,58 @@ def reconstruct_timeline(db: Session, investigation: Investigation, actor: str =
         created_events.append(ev)
 
     # Cross-artifact temporal contradiction: execution before any download (if both present and same filename)
-    if download_times and exec_times:
-        earliest_dl = min(download_times)
-        earliest_ex = min(exec_times)
-        if earliest_ex < earliest_dl and (earliest_dl - earliest_ex).total_seconds() > 5:
+    if download_items and exec_items:
+        earliest_dl_ts, earliest_dl_art = min(download_items, key=lambda x: x[0])
+        earliest_ex_ts, earliest_ex_art = min(exec_items, key=lambda x: x[0])
+        if earliest_ex_ts < earliest_dl_ts and (earliest_dl_ts - earliest_ex_ts).total_seconds() > 5:
             msg = (
-                f"Execution timestamp ({earliest_ex.isoformat()}) precedes earliest browser download "
-                f"({earliest_dl.isoformat()}); possible clock skew, pre-existing binary, or timestomping."
+                f"Execution timestamp ({earliest_ex_ts.isoformat()}) precedes earliest browser download "
+                f"({earliest_dl_ts.isoformat()}); possible clock skew, pre-existing binary, or timestomping."
             )
             inconsistencies.append(msg)
             anomaly_ev = TimelineEvent(
                 investigation_id=investigation.id,
-                timestamp_utc=earliest_ex,
-                original_timestamp_raw=earliest_ex.isoformat(),
+                artifact_id=earliest_ex_art.id,
+                evidence_id=earliest_ex_art.evidence_id,
+                timestamp_utc=earliest_ex_ts,
+                original_timestamp_raw=earliest_ex_ts.isoformat(),
                 original_timezone="UTC",
                 event_type="anomaly",
                 user_account="SYSTEM",
                 severity="high",
                 title="TEMPORAL SEQUENCE CONTRADICTION: Execution precedes download",
                 description=msg,
-                source_path="Cross-artifact timeline correlation",
+                source_path=earliest_ex_art.original_path,
+                inconsistency_flag=True,
+                inconsistency_detail=msg,
+                is_demo=investigation.is_demo,
+            )
+            db.add(anomaly_ev)
+            created_events.append(anomaly_ev)
+
+    # Cross-artifact temporal contradiction: suspicious network flow precedes earliest download
+    if download_items and network_items:
+        earliest_dl_ts, earliest_dl_art = min(download_items, key=lambda x: x[0])
+        earliest_net_ts, earliest_net_art = min(network_items, key=lambda x: x[0])
+        if earliest_net_ts < earliest_dl_ts and (earliest_dl_ts - earliest_net_ts).total_seconds() > 60:
+            msg = (
+                f"Network telemetry ({earliest_net_ts.isoformat()}) precedes earliest recorded download "
+                f"({earliest_dl_ts.isoformat()}); possible timezone offset, clock skew, or pre-existing implant."
+            )
+            inconsistencies.append(msg)
+            anomaly_ev = TimelineEvent(
+                investigation_id=investigation.id,
+                artifact_id=earliest_net_art.id,
+                evidence_id=earliest_net_art.evidence_id,
+                timestamp_utc=earliest_net_ts,
+                original_timestamp_raw=earliest_net_ts.isoformat(),
+                original_timezone="UTC",
+                event_type="anomaly",
+                user_account="SYSTEM",
+                severity="high",
+                title="TEMPORAL SEQUENCE CONTRADICTION: Network flow precedes download",
+                description=msg,
+                source_path=earliest_net_art.original_path,
                 inconsistency_flag=True,
                 inconsistency_detail=msg,
                 is_demo=investigation.is_demo,

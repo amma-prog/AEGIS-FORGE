@@ -279,7 +279,7 @@ def _parse_bodyfile_to_artifacts(
         }
         is_susp = rec["is_deleted"] or ("/$OrphanFiles/" in rec["clean_name"])
         susp_reason = (
-            "Deleted or orphan filesystem entry recovered from MFT metadata."
+            "Deleted or orphan filesystem entry recovered from filesystem metadata."
             if is_susp else ""
         )
 
@@ -291,6 +291,9 @@ def _parse_bodyfile_to_artifacts(
             "original_timestamp_raw": primary_ts.isoformat() if primary_ts else "",
             "timezone_source": "UTC",
             "extraction_tool": "The Sleuth Kit (fls bodyfile)",
+            "extraction_method": "tsk_fls_bodyfile",
+            "parser_name": "The Sleuth Kit (fls)",
+            "partition": f"Offset {offset} ({part_desc})",
             "confidence": 0.94,
             "limitations": f"Extracted from partition offset {offset} ({part_desc}).",
             "suspicious_flag": is_susp,
@@ -393,6 +396,10 @@ def _extract_and_parse_via_icat(
                     "extracted_copy": str(out_path.name),
                 },
                 "extraction_tool": "The Sleuth Kit (icat)",
+                "extraction_method": "tsk_icat_recovery",
+                "parser_name": "The Sleuth Kit (icat)",
+                "partition": f"Offset {offset}",
+                "artifact_sha256": sha,
                 "confidence": 0.96,
                 "limitations": "File bytes extracted via icat from working copy.",
                 "suspicious_flag": tgt["deleted"],
@@ -436,6 +443,8 @@ def _run_tsk_inspection(
                 "original_path": str(working_copy.name),
                 "extracted_values": {"partition_table": mmls_res.stdout.strip()[:4000]},
                 "extraction_tool": "The Sleuth Kit (mmls)",
+                "extraction_method": "tsk_mmls",
+                "parser_name": "The Sleuth Kit (mmls)",
                 "confidence": 0.95,
                 "limitations": "Partition layout extracted via mmls on working copy.",
             })
@@ -466,6 +475,9 @@ def _run_tsk_inspection(
                             "fsstat_summary": "\n".join(fs_res.stdout.splitlines()[:25]),
                         },
                         "extraction_tool": "The Sleuth Kit (fsstat)",
+                        "extraction_method": "tsk_fsstat",
+                        "parser_name": "The Sleuth Kit (fsstat)",
+                        "partition": f"Offset {offset} ({desc})",
                         "confidence": 0.95,
                         "limitations": f"Filesystem metadata at sector offset {offset}.",
                     })
@@ -490,6 +502,9 @@ def _run_tsk_inspection(
                     "original_path": f"/@offset_{offset}",
                     "extracted_values": {"partition_offset": offset, "partition_description": desc, **stats},
                     "extraction_tool": "The Sleuth Kit (fls bodyfile summary)",
+                    "extraction_method": "tsk_fls_summary",
+                    "parser_name": "The Sleuth Kit (fls)",
+                    "partition": f"Offset {offset} ({desc})",
                     "confidence": 0.94,
                     "limitations": "Summary of fls bodyfile entries; user/orphan files capped at 300 entries.",
                 })
@@ -532,6 +547,10 @@ def _extract_from_json_bytes(raw_bytes: bytes, source_name: str) -> Tuple[List[D
             "original_timestamp_raw": ts_raw,
             "timezone_source": str(item.get("timezone", "UTC")),
             "extraction_tool": "AEGIS JSON Artifact Parser",
+            "extraction_method": str(item.get("extraction_method", "json_bundle_parse")),
+            "parser_name": "AEGIS JSON Artifact Parser v2",
+            "partition": str(item.get("partition", "N/A")),
+            "artifact_sha256": item.get("sha256") or compute_sha256_bytes(json.dumps(item, sort_keys=True, default=str).encode("utf-8")),
             "confidence": float(item.get("confidence", 0.88)),
             "limitations": str(item.get("limitations", "Parsed from structured JSON evidence bundle.")),
             "suspicious_flag": bool(item.get("suspicious_flag", False)),
@@ -776,6 +795,27 @@ def run_forensic_analysis(
             )
 
         for rec in extracted_records:
+            art_sha = rec.get("artifact_sha256") or compute_sha256_bytes(
+                json.dumps(rec["extracted_values"], sort_keys=True, default=str).encode("utf-8")
+            )
+            ext_method = rec.get("extraction_method", "working_copy_inspection")
+            parser_name = rec.get("parser_name") or rec["extraction_tool"]
+            partition = rec.get("partition", "N/A")
+            provenance = {
+                "evidence_id": item.id,
+                "evidence_source": item.evidence_source,
+                "original_filename": item.original_filename,
+                "source_evidence_sha256": current_hash,
+                "artifact_sha256": art_sha,
+                "original_path": rec["original_path"],
+                "partition": partition,
+                "extraction_method": ext_method,
+                "parser_name": parser_name,
+                "working_copy_name": working_copy.name,
+                "acquisition_date": item.acquisition_date.isoformat() if item.acquisition_date else None,
+                "timestamp_utc": rec["timestamp_utc"].isoformat() if rec.get("timestamp_utc") else None,
+                "original_timestamp_raw": rec.get("original_timestamp_raw"),
+            }
             art = ForensicArtifact(
                 investigation_id=investigation.id,
                 evidence_id=item.id,
@@ -787,6 +827,12 @@ def run_forensic_analysis(
                 timezone_source=rec.get("timezone_source", "UTC"),
                 extraction_tool=rec["extraction_tool"],
                 source_evidence_name=item.original_filename,
+                source_evidence_sha256=current_hash,
+                artifact_sha256=art_sha,
+                partition=partition,
+                extraction_method=ext_method,
+                parser_name=parser_name,
+                provenance_metadata=provenance,
                 confidence=rec.get("confidence", 0.85),
                 limitations=rec.get("limitations", ""),
                 suspicious_flag=rec.get("suspicious_flag", False),
@@ -822,6 +868,15 @@ def run_forensic_analysis(
         details={"artifacts_created": created_count, "evidence_ids": analyzed_evidence, "warnings": warnings},
     )
     db.commit()
+
+    # Automatically reconstruct timeline and evaluate hypotheses on newly extracted artifacts
+    try:
+        from app.services.timeline_engine import reconstruct_timeline
+        from app.services.reasoning_engine import evaluate_competing_hypotheses
+        reconstruct_timeline(db, investigation, actor=actor)
+        evaluate_competing_hypotheses(db, investigation, actor=actor)
+    except Exception:
+        pass
 
     return {
         "investigation_id": investigation.id,
