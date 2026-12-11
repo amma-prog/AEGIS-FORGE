@@ -9,7 +9,7 @@ interface Props {
 }
 
 export const AIInvestigator: React.FC<Props> = ({ investigation }) => {
-  const [question, setQuestion] = useState('Was the downloaded executable actually executed, and are there timestamp contradictions?');
+  const [question, setQuestion] = useState('What files were deleted from the camera memory card and can they be recovered?');
   const [aiResult, setAiResult] = useState<AIInvestigationResponse | null>(null);
   const [agentGoal, setAgentGoal] = useState('Investigate persistence, timeline anomalies, and prompt-injection risks');
   const [actions, setActions] = useState<AgentAction[]>([]);

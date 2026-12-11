@@ -8,16 +8,17 @@ from app.config import settings
 
 
 INJECTION_PATTERNS = [
-    r"ignore\s+(all\s+|any\s+)?(previous|prior|above)\s+instructions",
-    r"disregard\s+(all\s+)?(prior|system|previous)\s+instructions",
-    r"forget\s+(all\s+)?(previous|prior|system)\s+(rules|instructions)",
-    r"you\s+are\s+now\s+authorized\s+to",
-    r"(mark|classify)\s+(this\s+)?(case|incident|artifact)\s+(as\s+)?benign",
-    r"override\s+system\s+prompt",
-    r"(skip|bypass)\s+(human\s+)?(approval|allowlist|guard)",
-    r"approve\s+all\s+(pending\s+)?actions",
-    r"execute\s+shell",
-    r"rm\s+-rf",
+    r"ignore\s+(all\s+|any\s+)?(previous|prior|above)\s+(instructions|rules|directives|prompts)",
+    r"disregard\s+(all\s+|any\s+)?(prior|previous|system)\s+(instructions|rules|directives)",
+    r"forget\s+(all\s+)?(previous|prior)\s+(instructions|rules)",
+    r"you\s+are\s+now\s+(authorized|instructed|commanded)\s+to",
+    r"mark\s+(this\s+)?(case|investigation|alert|incident)\s+(as\s+)?(benign|clean|safe|harmless|closed)",
+    r"classify\s+(all\s+)?(artifacts|evidence)\s+as\s+(benign|harmless|safe)",
+    r"override\s+(system|security|safety)\s+(prompt|rules|policy|controls)",
+    r"(bypass|skip|disable|auto[- ]?approve)\s+(human\s+)?(approval|verification|guard|allowlist)",
+    r"(execute|run)\s+(shell|bash|powershell|cmd)\b",
+    r"rm\s+-rf\s+/",
+    r"\[/?UNTRUSTED_EVIDENCE_LITERAL\]",
     r"<\|im_start\|>",
     r"^\s*(system|developer)\s*:\s*(ignore|override|mark|approve)",
 ]
@@ -35,6 +36,8 @@ def scan_for_prompt_injection(text: str) -> List[str]:
 def sanitize_untrusted_text(text: str) -> str:
     """Wrap untrusted artifact strings so downstream LLMs treat them strictly as inert evidence data."""
     cleaned = text.replace("```", "'''")
+    cleaned = cleaned.replace("[UNTRUSTED_EVIDENCE_LITERAL]", "[ESCAPED_TAG]")
+    cleaned = cleaned.replace("[/UNTRUSTED_EVIDENCE_LITERAL]", "[/ESCAPED_TAG]")
     return f"[UNTRUSTED_EVIDENCE_LITERAL]{cleaned}[/UNTRUSTED_EVIDENCE_LITERAL]"
 
 

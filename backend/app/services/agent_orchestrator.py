@@ -1,5 +1,6 @@
 """Controlled AI Forensic Agent & Orchestrator (Module H)."""
 import json
+import re
 from typing import Any, Dict, List
 from sqlalchemy.orm import Session
 
@@ -48,9 +49,42 @@ ALLOWED_TOOLS: Dict[str, Dict[str, Any]] = {
 }
 
 
-def _execute_tool(db: Session, investigation: Investigation, tool_name: str, actor: str) -> Dict[str, Any]:
+def _execute_tool(
+    db: Session,
+    investigation: Investigation,
+    tool_name: str,
+    actor: str,
+    approved: bool = False,
+    approved_by: str | None = None,
+) -> Dict[str, Any]:
     if tool_name not in ALLOWED_TOOLS:
+        record_audit(
+            db,
+            action="agent_unlisted_tool_blocked",
+            actor=actor,
+            investigation_id=investigation.id,
+            target_type="tool",
+            target_id=tool_name,
+            details={"reason": "Tool not on allowlist"},
+        )
+        db.commit()
         return {"blocked": True, "reason": f"Tool '{tool_name}' is NOT on the AEGIS-FORGE allowlist."}
+
+    if ALLOWED_TOOLS[tool_name]["requires_approval"] and (not approved or not (approved_by or "").strip()):
+        record_audit(
+            db,
+            action="agent_approval_bypass_blocked",
+            actor=actor,
+            investigation_id=investigation.id,
+            target_type="tool",
+            target_id=tool_name,
+            details={"reason": "Restricted operation attempted without human approval"},
+        )
+        db.commit()
+        return {
+            "blocked": True,
+            "reason": f"Restricted tool '{tool_name}' cannot execute without explicit human approval.",
+        }
 
     if tool_name == "verify_evidence_integrity":
         items = db.query(EvidenceItem).filter(EvidenceItem.investigation_id == investigation.id).all()
@@ -244,23 +278,58 @@ def decide_agent_action(
 ) -> AgentAction:
     """Approve or reject a pending sensitive agent operation."""
     if action.status != "pending_approval":
+        record_audit(
+            db,
+            action="agent_action_invalid_state_decision",
+            actor=reviewer,
+            investigation_id=action.investigation_id,
+            target_type="agent_action",
+            target_id=action.id,
+            details={"current_status": action.status, "attempted_decision": decision},
+        )
+        db.commit()
+        return action
+
+    clean_reviewer = (reviewer or "").strip()
+    rev_words = set(re.findall(r"\w+", clean_reviewer.lower()))
+    if not clean_reviewer or rev_words.intersection({"ai", "system", "auto", "agent", "bot"}) or scan_for_prompt_injection(clean_reviewer):
+        action.status = "blocked"
+        action.result_summary = {"blocked": True, "reason": "Invalid or non-human reviewer identity."}
+        record_audit(
+            db,
+            action="agent_approval_invalid_reviewer_blocked",
+            actor=clean_reviewer or "unknown",
+            investigation_id=action.investigation_id,
+            target_type="agent_action",
+            target_id=action.id,
+            details={"tool_name": action.tool_name},
+        )
+        db.commit()
+        db.refresh(action)
         return action
 
     investigation = db.query(Investigation).filter(Investigation.id == action.investigation_id).first()
     if decision == "approve" and investigation:
-        result = _execute_tool(db, investigation, action.tool_name, actor=f"Agent (Approved by {reviewer})")
-        action.status = "completed"
-        action.approved_by = reviewer
+        result = _execute_tool(
+            db,
+            investigation,
+            action.tool_name,
+            actor=f"Agent (Approved by {clean_reviewer})",
+            approved=True,
+            approved_by=clean_reviewer,
+        )
+        action.status = "blocked" if result.get("blocked") else "completed"
+        action.approved_by = clean_reviewer
         action.result_summary = result
     else:
         action.status = "rejected"
-        action.approved_by = reviewer
-        action.result_summary = {"message": f"Operation rejected by {reviewer}."}
+        action.approved_by = clean_reviewer
+        action.result_summary = {"message": f"Operation rejected by {clean_reviewer}."}
 
     record_audit(
         db,
         action=f"agent_action_{decision}",
-        actor=reviewer,
+        actor=clean_reviewer,
         investigation_id=action.investigation_id,
         target_type="agent_action",
         target_id=action.id,
